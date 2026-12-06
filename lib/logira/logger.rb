@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 require 'json'
 require 'net/http'
 require 'openssl'
@@ -10,10 +12,19 @@ module Logira
   class Logger
     # Hard ceiling on in-memory queue depth.
     MAX_QUEUE_SIZE    = 10_000
-    # An entry re-queued this many times is permanently dropped.
+    # An entry that fails this many times is permanently dropped (5 total attempts).
     MAX_ENTRY_RETRIES = 5
     # Messages exceeding this byte count are truncated before enqueueing.
     MAX_MESSAGE_BYTES = 65_536
+    # Metadata serialized JSON exceeding this byte count is rejected.
+    MAX_METADATA_BYTES = 65_536
+    # trace_id values exceeding this character count are rejected.
+    MAX_TRACE_ID_LENGTH = 512
+    # Custom level strings exceeding this character count are rejected.
+    MAX_LEVEL_LENGTH = 64
+    # service and environment strings exceeding these character counts are rejected.
+    MAX_SERVICE_LENGTH     = 256
+    MAX_ENVIRONMENT_LENGTH = 256
     # Maximum seconds to wait for the flush thread to exit gracefully before force-killing.
     SHUTDOWN_THREAD_TIMEOUT = 15
 
@@ -34,17 +45,26 @@ module Logira
     def initialize(api_key:, endpoint: ENV.fetch('LOGIRA_ENDPOINT', 'https://api.logira.com'), batch_size: 20,
                    flush_interval: 5, service: nil, environment: nil)
       raise ArgumentError, 'endpoint must not be nil'          if endpoint.nil?
-      raise ArgumentError, 'api_key must not be nil or empty'  if api_key.nil? || api_key.to_s.strip.empty?
-      raise ArgumentError, 'batch_size must be between 1 and 100' unless (1..100).cover?(batch_size)
+      raise ArgumentError, 'api_key must not be nil, empty, or blank' if api_key.nil? || api_key.to_s.strip.empty?
+      raise ArgumentError, 'batch_size must be an Integer between 1 and 100' unless batch_size.is_a?(Integer) && (1..100).cover?(batch_size)
       raise ArgumentError, 'flush_interval must be positive'      unless flush_interval.is_a?(Numeric) && flush_interval > 0
+
+      svc_str = service&.to_s&.strip
+      if svc_str && svc_str.length > MAX_SERVICE_LENGTH
+        raise ArgumentError, "service must not exceed #{MAX_SERVICE_LENGTH} characters"
+      end
+
+      env_input = environment || ENV['APP_ENV'] || ENV['RACK_ENV'] || ENV['RAILS_ENV']
+      env_str   = env_input&.to_s&.strip
+      if env_str && env_str.length > MAX_ENVIRONMENT_LENGTH
+        raise ArgumentError, "environment must not exceed #{MAX_ENVIRONMENT_LENGTH} characters"
+      end
 
       @api_key        = api_key.to_s.freeze
       @batch_size     = batch_size
       @flush_interval = flush_interval
-      @service        = service&.to_s&.strip
-
-      env          = environment || ENV['APP_ENV'] || ENV['RACK_ENV'] || ENV['RAILS_ENV']
-      @environment = env&.to_s&.strip
+      @service        = svc_str
+      @environment    = env_str
 
       base = endpoint.chomp('/').sub(%r{/v1\z}, '')
       begin
@@ -54,6 +74,9 @@ module Logira
       end
       if @uri.host.nil? || @uri.host.empty?
         raise ArgumentError, "logira-sdk: endpoint '#{sanitize_endpoint(endpoint)}' has no host (relative URIs are not supported)"
+      end
+      unless %w[http https].include?(@uri.scheme)
+        raise ArgumentError, "logira-sdk: endpoint scheme must be http or https, got '#{@uri.scheme}'"
       end
 
       begin
@@ -184,7 +207,7 @@ module Logira
           dropped_count = batch.size - to_requeue.size
           if dropped_count > 0
             noun         = dropped_count == 1 ? 'entry' : 'entries'
-            dropped_warn = "[logira-sdk] #{dropped_count} log #{noun} permanently dropped after #{MAX_ENTRY_RETRIES} failed retries"
+            dropped_warn = "[logira-sdk] #{dropped_count} log #{noun} permanently dropped after #{MAX_ENTRY_RETRIES} failed attempts"
           end
           @queue.unshift(*to_requeue) unless to_requeue.empty?
           excess = @queue.size - MAX_QUEUE_SIZE
@@ -207,18 +230,30 @@ module Logira
       raise ArgumentError, 'metadata must be a Hash'        unless metadata.nil? || metadata.is_a?(Hash)
 
       level   = level.to_s.strip.downcase
+      if level.length > MAX_LEVEL_LENGTH
+        raise ArgumentError, "level must not exceed #{MAX_LEVEL_LENGTH} characters"
+      end
       message = message.to_s
       raise ArgumentError, 'message must not be nil or empty' if message.empty?
+      if !trace_id.nil? && trace_id.to_s.length > MAX_TRACE_ID_LENGTH
+        raise ArgumentError, "trace_id must not exceed #{MAX_TRACE_ID_LENGTH} characters"
+      end
       if message.bytesize > MAX_MESSAGE_BYTES
         Kernel.warn "[logira-sdk] message truncated to #{MAX_MESSAGE_BYTES} bytes"
-        message = message.byteslice(0, MAX_MESSAGE_BYTES)
+        # byteslice may cut in the middle of a multi-byte UTF-8 sequence; scrub
+        # with an empty replacement to remove (not replace) the broken tail so
+        # the result is always valid UTF-8 AND stays within MAX_MESSAGE_BYTES.
+        message = message.byteslice(0, MAX_MESSAGE_BYTES).scrub('')
       end
 
       unless metadata.nil?
         begin
-          JSON.generate(metadata)
+          meta_json = JSON.generate(metadata)
         rescue TypeError, JSON::GeneratorError => e
           raise ArgumentError, "metadata contains non-JSON-serializable values: #{e.message}"
+        end
+        if meta_json.bytesize > MAX_METADATA_BYTES
+          raise ArgumentError, "metadata serializes to #{meta_json.bytesize} bytes, exceeding the #{MAX_METADATA_BYTES}-byte limit"
         end
       end
 
@@ -310,7 +345,10 @@ module Logira
         return
       end
 
-      raise "HTTP #{code}: #{response.body.to_s[0, 200]}" unless response.is_a?(Net::HTTPSuccess)
+      # Scrub the body before including it in the error message: a malicious or
+      # misconfigured server could inject control characters or oversized content
+      # into stderr via Kernel.warn in flush_once's rescue clause.
+      raise "HTTP #{code}: #{response.body.to_s.scrub('')[0, 200]}" unless response.is_a?(Net::HTTPSuccess)
     rescue *TRANSPORT_ERRORS
       # Only close the connection for socket/transport failures. A clean HTTP
       # 5xx RuntimeError leaves the TCP connection in a healthy state.

@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module Logira
   # Nil contract: level and message are always non-empty Strings (guaranteed by Logger#enqueue).
   # environment, service, hostname, and trace_id may be nil; to_h omits nil/empty optional fields.

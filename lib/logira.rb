@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 require_relative 'logira/log_level'
 require_relative 'logira/log_entry'
 require_relative 'logira/logger'

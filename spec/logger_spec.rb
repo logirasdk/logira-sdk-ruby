@@ -43,7 +43,7 @@ RSpec.describe Logira::Logger do
     end
 
     it 'raises on blank api_key' do
-      expect { TestLogger.new(api_key: '   ') }.to raise_error(ArgumentError, /api_key/)
+      expect { TestLogger.new(api_key: '   ') }.to raise_error(ArgumentError, /blank/)
     end
 
     it 'raises on nil endpoint' do
@@ -58,6 +58,14 @@ RSpec.describe Logira::Logger do
       expect { TestLogger.new(api_key: api_key, batch_size: 101) }.to raise_error(ArgumentError, /batch_size/)
     end
 
+    it 'raises when batch_size is a Float' do
+      expect { TestLogger.new(api_key: api_key, batch_size: 1.5) }.to raise_error(ArgumentError, /batch_size/)
+    end
+
+    it 'raises when batch_size is a Rational' do
+      expect { TestLogger.new(api_key: api_key, batch_size: Rational(3, 2)) }.to raise_error(ArgumentError, /batch_size/)
+    end
+
     it 'raises when flush_interval is zero' do
       expect { TestLogger.new(api_key: api_key, flush_interval: 0) }.to raise_error(ArgumentError, /flush_interval/)
     end
@@ -70,6 +78,56 @@ RSpec.describe Logira::Logger do
       begin
         l = TestLogger.new(api_key: api_key, endpoint: 'https://api.logira.com/v1')
         expect(l.instance_variable_get(:@uri).to_s).to eq('https://api.logira.com/v1/logs/batch')
+      ensure
+        l&.shutdown rescue nil
+      end
+    end
+
+    it 'raises when endpoint scheme is not http or https' do
+      expect { TestLogger.new(api_key: api_key, endpoint: 'ftp://logs.example.com') }
+        .to raise_error(ArgumentError, /scheme must be http or https/)
+    end
+
+    it 'accepts an http endpoint' do
+      begin
+        l = TestLogger.new(api_key: api_key, endpoint: 'http://localhost:3000')
+        expect(l.instance_variable_get(:@uri).scheme).to eq('http')
+      ensure
+        l&.shutdown rescue nil
+      end
+    end
+
+    it 'raises when service exceeds MAX_SERVICE_LENGTH' do
+      long_svc = 'x' * (Logira::Logger::MAX_SERVICE_LENGTH + 1)
+      expect { TestLogger.new(api_key: api_key, service: long_svc) }
+        .to raise_error(ArgumentError, /service/)
+    end
+
+    it 'raises when environment exceeds MAX_ENVIRONMENT_LENGTH' do
+      long_env = 'e' * (Logira::Logger::MAX_ENVIRONMENT_LENGTH + 1)
+      expect { TestLogger.new(api_key: api_key, environment: long_env) }
+        .to raise_error(ArgumentError, /environment/)
+    end
+
+    it 'strips surrounding whitespace from service and environment' do
+      begin
+        l = TestLogger.new(api_key: api_key, service: '  api  ', environment: '  production  ')
+        expect(l.instance_variable_get(:@service)).to eq('api')
+        expect(l.instance_variable_get(:@environment)).to eq('production')
+      ensure
+        l&.shutdown rescue nil
+      end
+    end
+
+    it 'propagates service and environment to log entries' do
+      begin
+        l = TestLogger.new(api_key: api_key, service: 'worker', environment: 'staging',
+                           batch_size: 10, flush_interval: 60)
+        l.info('test')
+        l.flush
+        entry = l.sent_batches.flatten.first
+        expect(entry.service).to eq('worker')
+        expect(entry.environment).to eq('staging')
       ensure
         l&.shutdown rescue nil
       end
@@ -141,6 +199,18 @@ RSpec.describe Logira::Logger do
     it 'raises ArgumentError on whitespace-only level' do
       expect { logger.custom('   ', 'msg') }.to raise_error(ArgumentError, /level/)
     end
+
+    it 'raises ArgumentError when level exceeds MAX_LEVEL_LENGTH' do
+      long_level = 'x' * (Logira::Logger::MAX_LEVEL_LENGTH + 1)
+      expect { logger.custom(long_level, 'msg') }.to raise_error(ArgumentError, /level/)
+    end
+
+    it 'accepts a level exactly at MAX_LEVEL_LENGTH' do
+      level_at_limit = 'a' * Logira::Logger::MAX_LEVEL_LENGTH
+      logger.custom(level_at_limit, 'msg')
+      logger.flush
+      expect(logger.sent_batches.flatten.first.level).to eq(level_at_limit)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -167,7 +237,7 @@ RSpec.describe Logira::Logger do
       logger.flush
       expect(warned).to be true
       expect(logger.sent_batches.flatten.first.message.bytesize)
-        .to eq(Logira::Logger::MAX_MESSAGE_BYTES)
+        .to be <= Logira::Logger::MAX_MESSAGE_BYTES
     end
 
     it 'does not truncate messages exactly at MAX_MESSAGE_BYTES' do
@@ -176,6 +246,30 @@ RSpec.describe Logira::Logger do
       logger.flush
       expect(logger.sent_batches.flatten.first.message.bytesize)
         .to eq(Logira::Logger::MAX_MESSAGE_BYTES)
+    end
+
+    it 'produces valid UTF-8 after truncating a multibyte message' do
+      # 3-byte UTF-8 character (€); fill to just over the limit so the boundary
+      # falls mid-codepoint, then verify the stored message is valid UTF-8.
+      multibyte = "\u20AC" * ((Logira::Logger::MAX_MESSAGE_BYTES / 3) + 1)
+      allow(Kernel).to receive(:warn)
+      logger.info(multibyte)
+      logger.flush
+      stored = logger.sent_batches.flatten.first.message
+      expect(stored.encoding).to eq(Encoding::UTF_8)
+      expect(stored.valid_encoding?).to be true
+    end
+
+    it 'never stores more than MAX_MESSAGE_BYTES bytes after truncation and scrub' do
+      # 4-byte UTF-8 character (𝄞); a cut after MAX_MESSAGE_BYTES bytes lands
+      # inside the 4-byte sequence. scrub('') must remove (not replace) it so
+      # the result stays within MAX_MESSAGE_BYTES.
+      multibyte = "\u{1D11E}" * ((Logira::Logger::MAX_MESSAGE_BYTES / 4) + 1)
+      allow(Kernel).to receive(:warn)
+      logger.info(multibyte)
+      logger.flush
+      stored = logger.sent_batches.flatten.first.message
+      expect(stored.bytesize).to be <= Logira::Logger::MAX_MESSAGE_BYTES
     end
   end
 
@@ -201,6 +295,45 @@ RSpec.describe Logira::Logger do
       logger.info('msg', meta)
       logger.flush
       expect(logger.sent_batches.flatten.first.metadata).to eq({ 'count' => 1, 'label' => 'ok' })
+    end
+
+    it 'raises ArgumentError when metadata serializes beyond MAX_METADATA_BYTES' do
+      # Build a hash whose JSON representation exceeds the limit.
+      big_meta = { 'k' => 'v' * (Logira::Logger::MAX_METADATA_BYTES + 1) }
+      expect { logger.info('msg', big_meta) }
+        .to raise_error(ArgumentError, /exceeding the #{Logira::Logger::MAX_METADATA_BYTES}-byte limit/)
+    end
+
+    it 'accepts metadata whose JSON is exactly MAX_METADATA_BYTES bytes' do
+      # Construct a hash whose JSON is exactly MAX_METADATA_BYTES bytes.
+      # JSON.generate({k:""}) = '{"k":""}' = 8 bytes; each extra char in the value adds 1 byte.
+      prefix = '{"k":"'
+      suffix = '"}'
+      value_len = Logira::Logger::MAX_METADATA_BYTES - prefix.bytesize - suffix.bytesize
+      meta = { 'k' => 'a' * value_len }
+      expect { logger.info('msg', meta) }.not_to raise_error
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  describe 'trace_id validation' do
+    it 'accepts a nil trace_id' do
+      logger.info('msg', nil, trace_id: nil)
+      logger.flush
+      expect(logger.sent_batches.flatten.first.trace_id).to be_nil
+    end
+
+    it 'accepts a trace_id within MAX_TRACE_ID_LENGTH' do
+      tid = 'a' * Logira::Logger::MAX_TRACE_ID_LENGTH
+      logger.info('msg', nil, trace_id: tid)
+      logger.flush
+      expect(logger.sent_batches.flatten.first.trace_id).to eq(tid)
+    end
+
+    it 'raises ArgumentError when trace_id exceeds MAX_TRACE_ID_LENGTH' do
+      long_tid = 'x' * (Logira::Logger::MAX_TRACE_ID_LENGTH + 1)
+      expect { logger.info('msg', nil, trace_id: long_tid) }
+        .to raise_error(ArgumentError, /trace_id/)
     end
   end
 
