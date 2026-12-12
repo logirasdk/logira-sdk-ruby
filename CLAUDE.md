@@ -12,7 +12,7 @@ Ruby client library for the Logira logging API.
 
 ```bash
 bundle install                # install dependencies (rspec)
-bundle exec rspec             # run all 67 tests
+bundle exec rspec             # run all 76 tests
 ruby scripts/consume-test.rb  # send 80 test logs across 4 services (needs LOGIRA_API_KEY)
 gem build logira-sdk.gemspec  # build .gem file
 ```
@@ -35,7 +35,7 @@ lib/
 scripts/
   consume-test.rb       # 80 logs across 4 services using sandbox key
 spec/
-  logger_spec.rb        # 67 RSpec examples using a send_batch-overriding subclass
+  logger_spec.rb        # 76 RSpec examples using a send_batch-overriding subclass
 CHANGELOG.md
 Gemfile
 logira-sdk.gemspec
@@ -47,7 +47,11 @@ logira-sdk.gemspec
 
 `api_key:` (required), `endpoint:` (default `ENV.fetch('LOGIRA_ENDPOINT', 'https://api.logira.com')`), `batch_size:` (default 20, must be an Integer 1–100), `flush_interval:` (default 5 s, must be positive Numeric), `service:`, `environment:`
 
-`service` and `environment` are stripped of surrounding whitespace at construction time and must not exceed 256 characters each. `api_key` is converted to String and frozen; it must not be nil, empty, or whitespace-only. `endpoint` has any trailing `/v1` suffix stripped automatically before appending `/v1/logs/batch`; its scheme must be `http` or `https`. Set `LOGIRA_ENDPOINT` to point at a staging or self-hosted instance without changing code.
+`service` and `environment` are stripped of surrounding whitespace and normalized to `nil` if blank (empty or whitespace-only). They must not exceed 256 characters each. Blank strings passed explicitly (e.g. `service: ''`) are treated identically to `nil`. `api_key` is converted to String and frozen; it must not be nil, empty, or whitespace-only. `endpoint` has any trailing `/v1` suffix stripped automatically before appending `/v1/logs/batch`; its scheme must be `http` or `https`. Set `LOGIRA_ENDPOINT` to point at a staging or self-hosted instance without changing code.
+
+`@api_key`, `@service`, `@environment`, and `@hostname` are all frozen after assignment. Do not add new shared string fields without freezing them.
+
+The `environment` parameter falls back to the first non-blank value among `ENV['APP_ENV']`, `ENV['RACK_ENV']`, `ENV['RAILS_ENV']` when not explicitly provided. Empty-string env vars are ignored (not treated as a valid environment name).
 
 ### Constants
 
@@ -62,6 +66,7 @@ logira-sdk.gemspec
 | `MAX_SERVICE_LENGTH` | 256 | service string character limit |
 | `MAX_ENVIRONMENT_LENGTH` | 256 | environment string character limit |
 | `SHUTDOWN_THREAD_TIMEOUT` | 15 | Seconds to wait for flush thread to exit gracefully before force-kill |
+| `DRAIN_TIMEOUT` | 30 | Maximum wall-clock seconds the shutdown drain loop may run before giving up |
 | `TRANSPORT_ERRORS` | (array) | Socket-level errors that close the connection |
 
 ### Public API
@@ -87,7 +92,12 @@ logira-sdk.gemspec
 
 ### Shutdown
 
-`Logira` module maintains a registry of live loggers. A single `at_exit` hook (registered once at load time) calls `shutdown` on each logger in a `begin/rescue StandardError/end` block. `shutdown` sets `@shutdown = true`, then signals `@stop_cv` (waking the flush thread immediately), joins the thread with a `SHUTDOWN_THREAD_TIMEOUT`-second timeout, and only force-kills if the join times out. After the thread stops, `@flushing` is unconditionally cleared (the thread may have been killed mid-flush), the queue is drained in batch-size chunks with a `no_progress >= 2` counter to abort on consecutive network failures, then the HTTP connection is torn down under `@flush_mutex`.
+`Logira` module maintains a registry of live loggers. A single `at_exit` hook (registered once at load time) calls `shutdown` on each logger in a `begin/rescue StandardError/end` block. `shutdown` sets `@shutdown = true`, then signals `@stop_cv` (waking the flush thread immediately), joins the thread with a `SHUTDOWN_THREAD_TIMEOUT`-second timeout, and only force-kills if the join times out. After the thread stops, `@flushing` is unconditionally cleared (the thread may have been killed mid-flush), the queue is drained in batch-size chunks, then the HTTP connection is torn down under `@flush_mutex`.
+
+Drain loop termination conditions (whichever fires first):
+1. Queue is empty.
+2. `no_progress >= 2` consecutive non-advancing iterations (network failure path).
+3. `DRAIN_TIMEOUT` wall-clock seconds have elapsed — prevents indefinitely long process exits when the queue is large and the network is slow. Uses `Process.clock_gettime(Process::CLOCK_MONOTONIC)` (immune to system clock adjustments). If entries remain unsent when the deadline fires, a warning is emitted to stderr.
 
 Drain loop `no_progress` counter: resets to `1` (not `0`) after any successful batch so that one subsequent failure immediately triggers the break — bounding drain time under alternating success/failure network conditions.
 
@@ -101,7 +111,7 @@ Drain loop `no_progress` counter: resets to `1` (not `0`) after any successful b
 
 - `nil` or empty string → `ArgumentError`
 - Non-string values are coerced with `.to_s` before length check
-- Exceeds `MAX_MESSAGE_BYTES` bytes → truncated with `byteslice` + `Kernel.warn`; the truncated result is passed through `scrub('')` to remove any incomplete multi-byte UTF-8 sequence, guaranteeing the stored string is valid UTF-8 and ≤ `MAX_MESSAGE_BYTES` bytes
+- Exceeds `MAX_MESSAGE_BYTES` bytes → truncated with `byteslice` + `scrub('')`; a warning is emitted reporting the original threshold and the actual final byte count (which may be slightly less than `MAX_MESSAGE_BYTES` after `scrub` removes any broken multi-byte tail). The stored string is always valid UTF-8 and ≤ `MAX_MESSAGE_BYTES` bytes.
 
 ### Metadata validation (enqueue)
 
@@ -114,9 +124,10 @@ Drain loop `no_progress` counter: resets to `1` (not `0`) after any successful b
 
 - Persistent `Net::HTTP` connection reused across flushes via `connection` helper (called inside `@flush_mutex`).
 - `connection` finishes any stale non-started `@http` before creating a replacement (avoids socket leaks when the server closes the persistent connection).
-- Timeouts: `open_timeout`, `read_timeout`, `write_timeout` all 10 s.
+- Timeouts: `open_timeout`, `read_timeout`, `write_timeout` all 10 s. `keep_alive_timeout` 30 s — aligns with common server idle-connection timeouts and avoids unnecessary TCP reconnects at the default 5 s flush interval.
 - SSL: `VERIFY_PEER` enforced; endpoint scheme must be `http` or `https` (validated at construction — `ftp://`, `file://`, etc. are rejected).
-- 4xx responses: batch permanently dropped (client error, retrying never helps).
+- 4xx responses (except 429): batch permanently dropped — client errors that retrying will never fix.
+- 429 Too Many Requests: treated as transient, same as 5xx — batch re-queued up to `MAX_ENTRY_RETRIES` total attempts. Do not add 429 to the permanent-drop condition.
 - 5xx / network errors: batch re-queued up to `MAX_ENTRY_RETRIES` total attempts. Transport errors (`TRANSPORT_ERRORS` constant) close and nil `@http`; clean HTTP errors leave the connection open.
 - Error messages from server responses are sanitized with `scrub('')` before being emitted via `Kernel.warn` to prevent control-character injection from a malicious server.
 
@@ -134,7 +145,7 @@ Value object. All fields are `attr_reader`. `level` is stored as-is (already a n
 
 ## Test suite
 
-67 examples in `spec/logger_spec.rb`. Uses `TestLogger < Logira::Logger` which overrides private `send_batch` to capture batches in `@sent_batches` and can simulate transport failures via `simulate_error(exception)`. Individual tests that need different behaviour use `define_singleton_method(:send_batch)` directly on the instance.
+76 examples in `spec/logger_spec.rb`. Uses `TestLogger < Logira::Logger` which overrides private `send_batch` to capture batches in `@sent_batches` and can simulate transport failures via `simulate_error(exception)`. Individual tests that need different behaviour use `define_singleton_method(:send_batch)` directly on the instance.
 
 All inline `TestLogger` instantiation (outside the `let` block) wraps in `begin/ensure l&.shutdown rescue nil/end` for deterministic thread cleanup.
 
@@ -160,3 +171,8 @@ All inline `TestLogger` instantiation (outside the `let` block) wraps in `begin/
 - **`MAX_ENTRY_RETRIES` counts attempts, not retries**: an entry starts with `retries = 0`; after each failure `increment_retries!` increments the counter. The entry is dropped when `retries >= MAX_ENTRY_RETRIES` (i.e. after the 5th failure). This gives 5 total send attempts, not 5 retries (which would be 6 attempts). Do not change the `>=` to `>`.
 - **Test auto-flush interference**: tests that install a `define_singleton_method(:send_batch)` override must use a `batch_size` larger than the number of enqueued entries. If `batch_size` ≤ entry count, the inline auto-flush triggers during `enqueue` (before the override is installed) using the original `TestLogger#send_batch`, populating `@sent_batches` unexpectedly.
 - **`trace_id` is validated but not coerced at enqueue**: the length check runs on `trace_id.to_s`, matching what `LogEntry` stores (`trace_id&.to_s`). Pass a String for clarity; non-string values are accepted as long as their `.to_s` form is within `MAX_TRACE_ID_LENGTH`.
+- **Blank service/environment are normalized to `nil`**: empty strings and whitespace-only strings passed to the constructor are stored as `nil`, not `''`. Do not add logic that distinguishes `nil` from `''` for these fields — they are equivalent.
+- **Empty env var values are ignored for environment fallback**: `ENV['RACK_ENV'] = ''` is not used as the environment. Only non-blank env var values are selected. This prevents Docker environments with empty-string env vars from silently stamping a blank `environment` field on every log entry.
+- **429 is not a permanent drop**: HTTP 429 Too Many Requests is a transient rate-limit response and is re-queued like a 5xx. Only 4xx responses other than 429 are permanently dropped. Do not widen the permanent-drop range to include 429.
+- **`DRAIN_TIMEOUT` uses `Process::CLOCK_MONOTONIC`**: always use `Process.clock_gettime(Process::CLOCK_MONOTONIC)` for the drain deadline — not `Time.now`, which is affected by NTP adjustments and can go backwards.
+- **Frozen shared strings**: `@api_key`, `@service`, `@environment`, and `@hostname` are all frozen. Any new string field stored on the Logger that is shared across log entries must also be frozen to prevent accidental mutation from concurrent Ruby runtimes (JRuby, Ractors).

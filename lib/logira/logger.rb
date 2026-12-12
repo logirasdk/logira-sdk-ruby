@@ -27,6 +27,9 @@ module Logira
     MAX_ENVIRONMENT_LENGTH = 256
     # Maximum seconds to wait for the flush thread to exit gracefully before force-killing.
     SHUTDOWN_THREAD_TIMEOUT = 15
+    # Maximum wall-clock seconds the shutdown drain loop may run before giving up.
+    # Prevents indefinitely long process exits when the queue is large and the network is slow.
+    DRAIN_TIMEOUT = 30
 
     # Socket/transport errors that mean the connection itself is broken.
     # Clean HTTP errors (4xx, 5xx RuntimeError) are excluded — a healthy TCP
@@ -50,12 +53,14 @@ module Logira
       raise ArgumentError, 'flush_interval must be positive'      unless flush_interval.is_a?(Numeric) && flush_interval > 0
 
       svc_str = service&.to_s&.strip
+      svc_str = nil if svc_str&.empty?
       if svc_str && svc_str.length > MAX_SERVICE_LENGTH
         raise ArgumentError, "service must not exceed #{MAX_SERVICE_LENGTH} characters"
       end
 
-      env_input = environment || ENV['APP_ENV'] || ENV['RACK_ENV'] || ENV['RAILS_ENV']
+      env_input = environment || [ENV['APP_ENV'], ENV['RACK_ENV'], ENV['RAILS_ENV']].find { |e| e && !e.strip.empty? }
       env_str   = env_input&.to_s&.strip
+      env_str   = nil if env_str&.empty?
       if env_str && env_str.length > MAX_ENVIRONMENT_LENGTH
         raise ArgumentError, "environment must not exceed #{MAX_ENVIRONMENT_LENGTH} characters"
       end
@@ -63,8 +68,8 @@ module Logira
       @api_key        = api_key.to_s.freeze
       @batch_size     = batch_size
       @flush_interval = flush_interval
-      @service        = svc_str
-      @environment    = env_str
+      @service        = svc_str&.freeze
+      @environment    = env_str&.freeze
 
       base = endpoint.chomp('/').sub(%r{/v1\z}, '')
       begin
@@ -80,7 +85,7 @@ module Logira
       end
 
       begin
-        @hostname = Socket.gethostname
+        @hostname = Socket.gethostname.freeze
       rescue StandardError
         @hostname = nil
       end
@@ -153,9 +158,13 @@ module Logira
       # no_progress counts consecutive non-advancing iterations. After any
       # successful batch it resets to 1 (not 0) so that one further failure
       # immediately breaks the loop — bounding drain time under alternating
-      # success/failure network conditions.
-      no_progress = 0
+      # success/failure network conditions. DRAIN_TIMEOUT caps total wall-clock
+      # drain time to prevent indefinitely long process exits when the queue is
+      # large and the network is slow.
+      no_progress  = 0
+      drain_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + DRAIN_TIMEOUT
       loop do
+        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= drain_deadline
         size_before = @mutex.synchronize { @queue.size }
         break if size_before == 0
         flush_once(draining: true)
@@ -168,6 +177,10 @@ module Logira
           # bounding drain time under alternating success/failure network conditions.
           no_progress = 1
         end
+      end
+      remaining = @mutex.synchronize { @queue.size }
+      if remaining > 0
+        Kernel.warn "[logira-sdk] shutdown drain stopped with #{remaining} entries unsent (timeout or network failure)"
       end
       # Acquire @flush_mutex to ensure no send_batch is in progress before
       # tearing down the HTTP connection.
@@ -201,20 +214,18 @@ module Logira
       overflow     = nil
 
       @mutex.synchronize do
-        if batch
-          batch.each(&:increment_retries!)
-          to_requeue    = batch.reject { |entry| entry.retries >= MAX_ENTRY_RETRIES }
-          dropped_count = batch.size - to_requeue.size
-          if dropped_count > 0
-            noun         = dropped_count == 1 ? 'entry' : 'entries'
-            dropped_warn = "[logira-sdk] #{dropped_count} log #{noun} permanently dropped after #{MAX_ENTRY_RETRIES} failed attempts"
-          end
-          @queue.unshift(*to_requeue) unless to_requeue.empty?
-          excess = @queue.size - MAX_QUEUE_SIZE
-          if excess > 0
-            @queue.pop(excess)
-            overflow = excess
-          end
+        batch.each(&:increment_retries!)
+        to_requeue    = batch.reject { |entry| entry.retries >= MAX_ENTRY_RETRIES }
+        dropped_count = batch.size - to_requeue.size
+        if dropped_count > 0
+          noun         = dropped_count == 1 ? 'entry' : 'entries'
+          dropped_warn = "[logira-sdk] #{dropped_count} log #{noun} permanently dropped after #{MAX_ENTRY_RETRIES} failed attempts"
+        end
+        @queue.unshift(*to_requeue) unless to_requeue.empty?
+        excess = @queue.size - MAX_QUEUE_SIZE
+        if excess > 0
+          @queue.pop(excess)
+          overflow = excess
         end
       end
 
@@ -239,11 +250,11 @@ module Logira
         raise ArgumentError, "trace_id must not exceed #{MAX_TRACE_ID_LENGTH} characters"
       end
       if message.bytesize > MAX_MESSAGE_BYTES
-        Kernel.warn "[logira-sdk] message truncated to #{MAX_MESSAGE_BYTES} bytes"
         # byteslice may cut in the middle of a multi-byte UTF-8 sequence; scrub
         # with an empty replacement to remove (not replace) the broken tail so
         # the result is always valid UTF-8 AND stays within MAX_MESSAGE_BYTES.
         message = message.byteslice(0, MAX_MESSAGE_BYTES).scrub('')
+        Kernel.warn "[logira-sdk] message exceeded #{MAX_MESSAGE_BYTES} bytes and was truncated to #{message.bytesize} bytes"
       end
 
       unless metadata.nil?
@@ -293,12 +304,13 @@ module Logira
       rescue StandardError
         nil
       end
-      http              = Net::HTTP.new(@uri.host, @uri.port)
-      http.use_ssl      = @uri.scheme == 'https'
-      http.verify_mode  = OpenSSL::SSL::VERIFY_PEER
-      http.open_timeout = 10
-      http.read_timeout = 10
-      http.write_timeout = 10
+      http                    = Net::HTTP.new(@uri.host, @uri.port)
+      http.use_ssl            = @uri.scheme == 'https'
+      http.verify_mode        = OpenSSL::SSL::VERIFY_PEER
+      http.open_timeout       = 10
+      http.read_timeout       = 10
+      http.write_timeout      = 10
+      http.keep_alive_timeout = 30
       http.start
       @http = http
     end
@@ -337,10 +349,12 @@ module Logira
 
       response = connection.request(request)
 
-      # 4xx errors are permanent (wrong key, malformed payload, etc.) — do not
-      # re-queue since retrying will never succeed.
+      # 429 Too Many Requests is a transient rate-limit response — re-queue by
+      # raising so flush_once retries up to MAX_ENTRY_RETRIES, same as 5xx.
+      # Other 4xx errors are permanent (wrong key, malformed payload, etc.) and
+      # are dropped immediately since retrying will never succeed.
       code = response.code.to_i
-      if (400..499).cover?(code)
+      if (400..499).cover?(code) && code != 429
         Kernel.warn "[logira-sdk] HTTP #{code} — batch of #{valid_hashes.size} dropped (client error)"
         return
       end

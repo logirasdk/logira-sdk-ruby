@@ -137,6 +137,59 @@ RSpec.describe Logira::Logger do
       expect(logger.instance_variable_get(:@api_key)).to be_frozen
     end
 
+    it 'freezes the stored hostname' do
+      h = logger.instance_variable_get(:@hostname)
+      expect(h).to be_frozen if h
+    end
+
+    it 'freezes the stored service when non-nil' do
+      begin
+        l = TestLogger.new(api_key: api_key, service: 'worker')
+        expect(l.instance_variable_get(:@service)).to be_frozen
+      ensure
+        l&.shutdown rescue nil
+      end
+    end
+
+    it 'freezes the stored environment when non-nil' do
+      begin
+        l = TestLogger.new(api_key: api_key, environment: 'production')
+        expect(l.instance_variable_get(:@environment)).to be_frozen
+      ensure
+        l&.shutdown rescue nil
+      end
+    end
+
+    it 'normalizes blank service to nil' do
+      begin
+        l = TestLogger.new(api_key: api_key, service: '   ')
+        expect(l.instance_variable_get(:@service)).to be_nil
+      ensure
+        l&.shutdown rescue nil
+      end
+    end
+
+    it 'normalizes blank environment to nil' do
+      begin
+        l = TestLogger.new(api_key: api_key, environment: '')
+        expect(l.instance_variable_get(:@environment)).to be_nil
+      ensure
+        l&.shutdown rescue nil
+      end
+    end
+
+    it 'ignores empty-string env var fallbacks for environment' do
+      begin
+        orig = ENV['RACK_ENV']
+        ENV['RACK_ENV'] = ''
+        l = TestLogger.new(api_key: api_key)
+        expect(l.instance_variable_get(:@environment)).to be_nil
+      ensure
+        ENV['RACK_ENV'] = orig
+        l&.shutdown rescue nil
+      end
+    end
+
     it 'stores flush_interval as an instance variable' do
       begin
         l = TestLogger.new(api_key: api_key, flush_interval: 7)
@@ -230,14 +283,25 @@ RSpec.describe Logira::Logger do
     end
 
     it 'truncates messages exceeding MAX_MESSAGE_BYTES and emits a warning' do
-      huge    = 'x' * (Logira::Logger::MAX_MESSAGE_BYTES + 100)
-      warned  = false
+      huge   = 'x' * (Logira::Logger::MAX_MESSAGE_BYTES + 100)
+      warned = false
       allow(Kernel).to receive(:warn) { |msg| warned = true if msg =~ /truncated/ }
       logger.info(huge)
       logger.flush
       expect(warned).to be true
       expect(logger.sent_batches.flatten.first.message.bytesize)
         .to be <= Logira::Logger::MAX_MESSAGE_BYTES
+    end
+
+    it 'truncation warning reports the actual stored byte count' do
+      # Pure ASCII — no broken UTF-8 tail, so stored size equals MAX_MESSAGE_BYTES exactly.
+      huge = 'x' * (Logira::Logger::MAX_MESSAGE_BYTES + 100)
+      warned_msg = nil
+      allow(Kernel).to receive(:warn) { |msg| warned_msg = msg if msg =~ /truncated/ }
+      logger.info(huge)
+      logger.flush
+      final_size = logger.sent_batches.flatten.first.message.bytesize
+      expect(warned_msg).to match(/#{final_size} bytes/)
     end
 
     it 'does not truncate messages exactly at MAX_MESSAGE_BYTES' do
@@ -404,6 +468,23 @@ RSpec.describe Logira::Logger do
       expect { 3.times { logger.shutdown } }.not_to raise_error
     end
 
+    it 'warns and stops drain when entries remain unsent after drain timeout' do
+      allow(Kernel).to receive(:warn)
+      begin
+        l = TestLogger.new(api_key: api_key, batch_size: 10, flush_interval: 60)
+        3.times { |i| l.info("timeout-test-#{i}") }
+        # DRAIN_TIMEOUT = 0 causes the deadline check to fire immediately on the
+        # first loop iteration, before any flush attempt, leaving entries unsent.
+        stub_const('Logira::Logger::DRAIN_TIMEOUT', 0)
+        warned_drain = false
+        allow(Kernel).to receive(:warn) { |msg| warned_drain = true if msg =~ /unsent/ }
+        l.shutdown
+        expect(warned_drain).to be true
+      ensure
+        l&.shutdown rescue nil
+      end
+    end
+
     it 'silently discards entries enqueued after shutdown' do
       logger.shutdown
       expect { logger.info('too late') }.not_to raise_error
@@ -446,6 +527,21 @@ RSpec.describe Logira::Logger do
       logger.flush
       expect(logger.instance_variable_get(:@queue)).to be_empty
       expect(logger.sent_batches.flatten.first.message).to eq('send-me')
+    end
+
+    it 're-queues entries on HTTP 429 (rate limit) rather than dropping permanently' do
+      allow(Kernel).to receive(:warn)
+      logger.info('rate-limited')
+      # 429 is NOT a permanent client error — send_batch raises RuntimeError for it
+      # (falls through the 4xx drop guard), and flush_once re-queues the batch.
+      logger.define_singleton_method(:send_batch) do |batch|
+        raise RuntimeError, 'HTTP 429: Too Many Requests'
+      end
+      logger.flush
+      queue = logger.instance_variable_get(:@queue)
+      expect(queue.size).to eq(1)
+      expect(queue.first.retries).to eq(1)
+      expect(queue.first.message).to eq('rate-limited')
     end
   end
 
