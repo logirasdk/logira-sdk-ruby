@@ -45,7 +45,7 @@ logira-sdk.gemspec
 
 ### Constructor parameters
 
-`api_key:` (required), `endpoint:` (default `ENV.fetch('LOGIRA_ENDPOINT', 'https://api.logira.com')`), `batch_size:` (default 20, must be an Integer 1–100), `flush_interval:` (default 5 s, must be positive Numeric), `service:`, `environment:`
+`api_key:` (required), `endpoint:` (default `ENV.fetch('LOGIRA_ENDPOINT', 'https://api.logirasdk.com')`), `batch_size:` (default 20, must be an Integer 1–100), `flush_interval:` (default 5 s, must be positive Numeric), `service:`, `environment:`
 
 `service` and `environment` are stripped of surrounding whitespace and normalized to `nil` if blank (empty or whitespace-only). They must not exceed 256 characters each. Blank strings passed explicitly (e.g. `service: ''`) are treated identically to `nil`. `api_key` is converted to String and frozen; it must not be nil, empty, or whitespace-only. `endpoint` has any trailing `/v1` suffix stripped automatically before appending `/v1/logs/batch`; its scheme must be `http` or `https`. Set `LOGIRA_ENDPOINT` to point at a staging or self-hosted instance without changing code.
 
@@ -164,7 +164,7 @@ All inline `TestLogger` instantiation (outside the `let` block) wraps in `begin/
 - **Inline `rescue` in blocks requires Ruby 2.5+**: the `at_exit` block uses an explicit `begin/rescue StandardError => e/end` form for Ruby 2.3 compatibility. Do not convert to `call rescue StandardError` inline syntax.
 - **Graceful shutdown requires `@stop_flag`**: `shutdown` signals `@stop_cv` to wake the flush thread immediately, but it also sets `@stop_flag = true` under `@stop_mutex` before signaling. Without the flag, a signal sent before the thread has entered `ConditionVariable#wait` is silently lost, leaving the thread to sleep for the full `flush_interval` before noticing `@shutdown`. The flag is checked inside the same `@stop_mutex` lock so the thread either sees the flag before waiting (skips the wait) or is woken by the signal (races resolved by the flag check on the next iteration).
 - **Flush thread rescues `StandardError` only**: the loop body uses `rescue StandardError` (not `rescue Exception`). Fatal errors like `NoMemoryError` propagate naturally and terminate the thread; `SignalException`/`SystemExit` are re-raised explicitly. Do not widen this to `rescue Exception`.
-- **`LOGIRA_ENDPOINT` env var**: set this to override the default API endpoint at the process level (e.g. for staging). The constructor default is `ENV.fetch('LOGIRA_ENDPOINT', 'https://api.logira.com')`.
+- **`LOGIRA_ENDPOINT` env var**: set this to override the default API endpoint at the process level (e.g. for staging). The constructor default is `ENV.fetch('LOGIRA_ENDPOINT', 'https://api.logirasdk.com')`.
 - **`sanitize_endpoint` strips credentials before error messages**: any `ArgumentError` about a bad endpoint uses `sanitize_endpoint` to remove `user:password@` from the URI. Do not remove this call when adding new endpoint-related error messages.
 - **Endpoint scheme is validated at construction**: only `http` and `https` are accepted. `ftp://`, `file://`, and other schemes raise `ArgumentError` immediately — they would otherwise fail silently at first flush.
 - **`scrub('')` not `scrub`**: message truncation and server response bodies both use `scrub('')` (removes broken bytes) rather than the default `scrub` (replaces with `\uFFFD` = 3 bytes). Using `scrub` on truncated content can produce a result slightly larger than the byte limit.

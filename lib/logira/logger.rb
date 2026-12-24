@@ -43,9 +43,9 @@ module Logira
       OpenSSL::SSL::SSLError, SocketError
     ].freeze
 
-    # endpoint must be the base URL without a /v1 suffix, e.g. 'https://api.logira.com'.
+    # endpoint must be the base URL without a /v1 suffix, e.g. 'https://api.logirasdk.com'.
     # If /v1 is included it is stripped automatically.
-    def initialize(api_key:, endpoint: ENV.fetch('LOGIRA_ENDPOINT', 'https://api.logira.com'), batch_size: 20,
+    def initialize(api_key:, endpoint: ENV.fetch('LOGIRA_ENDPOINT', 'https://api.logirasdk.com'), batch_size: 20,
                    flush_interval: 5, service: nil, environment: nil)
       raise ArgumentError, 'endpoint must not be nil'          if endpoint.nil?
       raise ArgumentError, 'api_key must not be nil, empty, or blank' if api_key.nil? || api_key.to_s.strip.empty?

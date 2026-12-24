@@ -1,5 +1,5 @@
 # Changelog
 
-## [0.1.0] - 2024-01-01
+## [0.1.0] - 2026-12-24
 
 Initial release of the Logira Ruby SDK.

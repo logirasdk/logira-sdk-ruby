@@ -76,8 +76,8 @@ RSpec.describe Logira::Logger do
 
     it 'strips a trailing /v1 suffix from the endpoint' do
       begin
-        l = TestLogger.new(api_key: api_key, endpoint: 'https://api.logira.com/v1')
-        expect(l.instance_variable_get(:@uri).to_s).to eq('https://api.logira.com/v1/logs/batch')
+        l = TestLogger.new(api_key: api_key, endpoint: 'https://api.logirasdk.com/v1')
+        expect(l.instance_variable_get(:@uri).to_s).to eq('https://api.logirasdk.com/v1/logs/batch')
       ensure
         l&.shutdown rescue nil
       end
