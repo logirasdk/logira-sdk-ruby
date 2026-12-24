@@ -72,7 +72,7 @@ logger = Logira::Logger.new(
 Set `LOGIRA_ENDPOINT` to point at a staging or self-hosted instance without changing code:
 
 ```bash
-LOGIRA_ENDPOINT=https://api-staging.logira.com ruby app.rb
+LOGIRA_ENDPOINT=https://api-staging.logirasdk.com ruby app.rb
 ```
 
 ## Log Levels
