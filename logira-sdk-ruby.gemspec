@@ -1,5 +1,5 @@
 Gem::Specification.new do |s|
-  s.name        = 'logira-sdk'
+  s.name        = 'logira-sdk-ruby'
   s.version     = '0.1.0'
   s.summary     = 'Official Ruby client library for Logira'
   s.description = 'Official Ruby client library for the Logira structured logging API. Buffers and batches log entries with automatic flushing and graceful shutdown.'

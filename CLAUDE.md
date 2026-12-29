@@ -4,7 +4,7 @@ Ruby client library for the Logira logging API.
 
 ## Package
 
-- Gem: `logira-sdk`
+- Gem: `logira-sdk-ruby`
 - Require: `require 'logira'`
 - Entry point: `lib/logira.rb` (requires the three sub-files)
 
@@ -14,7 +14,7 @@ Ruby client library for the Logira logging API.
 bundle install                # install dependencies (rspec)
 bundle exec rspec             # run all 76 tests
 ruby scripts/consume-test.rb  # send 80 test logs across 4 services (needs LOGIRA_API_KEY)
-gem build logira-sdk.gemspec  # build .gem file
+gem build logira-sdk-ruby.gemspec  # build .gem file
 ```
 
 If `bundle` is not on `PATH` (system Ruby), run tests directly:
